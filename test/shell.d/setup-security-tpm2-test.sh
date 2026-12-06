@@ -394,12 +394,6 @@ grep -q '^PCRS=7$' "$FAKE_ROOT/var/lib/omarchy/tpm2" || fail "state records PCR 
 (( $(wc -l <"$LOG_DIR/rebuild.log") == 1 )) || fail "enroll rebuilds boot images once"
 pass "Secure Boot ON enrolls disk passphrase with PCR 7 via CREDENTIALS_DIRECTORY and rebuilds boot images"
 
-reset_fixture
-OMARCHY_TPM2_ECC_SRK_HANDLE=0x81000009 run_cmd >/dev/null
-grep -q -- '--tpm2-seal-key-handle=0x81000009' "$LOG_DIR/enroll.log" ||
-  fail "uses persistent ECC P-256 SRK handle when available" "$(<"$LOG_DIR/enroll.log")"
-pass "uses persistent ECC P-256 SRK handle when available"
-
 # 2b. Enrollment with Secure Boot OFF binds empty PCRs, and older systemd uses yes.
 reset_fixture
 set_secure_boot 0
@@ -642,6 +636,46 @@ rm -f "$FAKE_ROOT/var/lib/omarchy/tpm2" "$FAKE_ROOT/etc/mkinitcpio.conf.d/99-oma
 run_cmd --off >/dev/null
 [[ -f $LUKS_DIR/slots/0 && ! -e $LUKS_DIR/slots/1 ]] ||
   fail "explicit --off revokes live Omarchy-marked slot even without state file or drop-in"
+
+# __rotate serializes behind the TPM2 lock: a no-op when off, and waits for an
+# in-flight first enrollment before rotating to the new passphrase.
+reset_fixture
+printf 'unused-passphrase\0' | run_cmd __rotate
+[[ ! -e $LUKS_DIR/slots/1 ]] || fail "__rotate is a no-op when TPM2 is off"
+
+exec 8>"$FAKE_ROOT/run/lock/omarchy-security-tpm2.lock"
+flock 8
+( exec 8>&-; printf 'rotated-after-lock\0' | run_cmd __rotate ) &
+rot_pid=$!
+sleep 0.1
+# Simulate first enrollment completing before releasing the lock.
+printf 'rotated-after-lock' >"$LUKS_DIR/slots/0"
+printf 'tpm2-sealed-old\n' >"$LUKS_DIR/slots/1"
+cat >"$LUKS_DIR/tokens/0" <<'EOF'
+    "0":{
+      "type":"systemd-tpm2",
+      "keyslots":["1"],
+      "tpm2-pcrs":[7],
+      "tpm2-pin":true
+    }
+EOF
+cat >"$LUKS_DIR/tokens/1" <<'EOF'
+    "1":{
+      "type":"omarchy-tpm2",
+      "keyslots":["1"]
+    }
+EOF
+cat >"$FAKE_ROOT/var/lib/omarchy/tpm2" <<'EOF'
+DEVICE_UUID=11111111-2222-3333-4444-555555555555
+KEY_SLOT=1
+PCRS=7
+INITRAMFS_HOOK=encrypt
+EOF
+touch "$FAKE_ROOT/etc/mkinitcpio.conf.d/99-omarchy-security-tpm2.conf"
+exec 8>&-
+wait "$rot_pid" || fail "__rotate succeeds after lock release"
+[[ ! -e $LUKS_DIR/slots/1 && -f $LUKS_DIR/slots/2 && $(<"$LOG_DIR/last-creds") == "rotated-after-lock|rotated-after-lock" ]] ||
+  fail "__rotate waits for in-flight enrollment and rotates old slot to new passphrase"
 
 reset_fixture
 run_cmd >/dev/null

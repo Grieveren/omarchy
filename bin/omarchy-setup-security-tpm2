@@ -391,77 +391,6 @@ format_pcr_policy() {
   fi
 }
 
-# Return a persistent ECC P-256 SRK handle (0x81000000..0x8100ffff) if the TPM
-# already has one persisted. ECC P-256 unsealing is ~150-200ms faster than
-# RSA-2048 on discrete TPM 2.0 chips (e.g. ST33). Returns 1 if none is found.
-detect_ecc_srk_handle() {
-  if [[ -n ${OMARCHY_TPM2_ECC_SRK_HANDLE:-} ]]; then
-    printf '%s\n' "$OMARCHY_TPM2_ECC_SRK_HANDLE"
-    return 0
-  fi
-  [[ -z $TEST_ROOT && -r /dev/tpmrm0 && -w /dev/tpmrm0 ]] || return 1
-  python3 -I - <<'PY' 2>/dev/null
-import os, struct, sys
-
-def tpm_cmd(fd, cmd):
-    os.write(fd, cmd)
-    hdr = os.read(fd, 10)
-    if len(hdr) < 10:
-        return None
-    _, size, rc = struct.unpack(">HII", hdr)
-    rest = b""
-    while len(rest) < size - 10:
-        chunk = os.read(fd, size - 10 - len(rest))
-        if not chunk:
-            break
-        rest += chunk
-    return (rc, rest) if rc == 0 else None
-
-try:
-    fd = os.open("/dev/tpmrm0", os.O_RDWR)
-except OSError:
-    sys.exit(1)
-try:
-    cmd = struct.pack(">HIIIII", 0x8001, 22, 0x0000017A, 1, 0x81000000, 64)
-    res = tpm_cmd(fd, cmd)
-    if not res or len(res[1]) < 9:
-        sys.exit(1)
-    body = res[1]
-    count = struct.unpack(">I", body[5:9])[0]
-    for i in range(count):
-        off = 9 + i * 4
-        if off + 4 > len(body):
-            break
-        handle = struct.unpack(">I", body[off:off + 4])[0]
-        if not (0x81000000 <= handle <= 0x8100FFFF):
-            continue
-        rp = struct.pack(">HIII", 0x8001, 14, 0x00000173, handle)
-        r = tpm_cmd(fd, rp)
-        if not r or len(r[1]) < 12:
-            continue
-        pub_size = struct.unpack(">H", r[1][0:2])[0]
-        if len(r[1]) < 2 + pub_size or pub_size < 18:
-            continue
-        pub = r[1][2:2 + pub_size]
-        alg, name_alg, attrs = struct.unpack(">HHI", pub[0:8])
-        if alg != 0x0023 or name_alg != 0x000B:
-            continue
-        if (attrs & 0x00030072) != 0x00030072:
-            continue
-        auth_len = struct.unpack(">H", pub[8:10])[0]
-        p = 10 + auth_len
-        if p + 12 > len(pub):
-            continue
-        sym_alg, sym_bits, sym_mode, scheme, curve_id = struct.unpack(">HHHHH", pub[p:p + 10])
-        if sym_alg == 0x0006 and sym_bits == 128 and sym_mode == 0x0043 and scheme == 0x0010 and curve_id == 0x0003:
-            print(f"0x{handle:08x}")
-            sys.exit(0)
-finally:
-    os.close(fd)
-sys.exit(1)
-PY
-}
-
 # Read a null-delimited disk passphrase from stdin, enroll it into TPM2 via
 # CREDENTIALS_DIRECTORY (never argv or exported env), configure initramfs /
 # cmdline, and rebuild boot images with full rollback on error.
@@ -628,24 +557,14 @@ enroll_locked() (
   # into the RAM-backed credential directory.
   passphrase=""
 
-  local pin_mode srk_handle="" help_out=""
+  local pin_mode
   pin_mode=$(tpm2_pin_enroll_mode)
-  help_out=$(systemd-cryptenroll --help 2>&1 || true)
-  if srk_handle=$(detect_ecc_srk_handle) && [[ -n $srk_handle ]] &&
-    [[ $help_out == *"--tpm2-seal-key-handle"* ]]; then
-    :
-  else
-    srk_handle=""
-  fi
 
   local -a enroll_args=(
     --tpm2-device=auto
     --tpm2-pcrs="$pcrs"
     --tpm2-with-pin="$pin_mode"
   )
-  if [[ -n $srk_handle ]]; then
-    enroll_args+=(--tpm2-seal-key-handle="$srk_handle")
-  fi
 
   enroll_started=1
   local enroll_out=""
@@ -812,6 +731,45 @@ remove_locked() {
   fi
 
   rm -f -- "$STATE_FILE"
+}
+
+# Atomically check under LOCK_FILE whether TPM2 is enrolled locally or still has
+# an omarchy-tpm2 ownership marker on the root LUKS2 header. Serializing this
+# check under the same lock as enroll_locked prevents a password change from
+# returning early while a concurrent first enrollment is sealing the old
+# passphrase.
+rotate_locked() {
+  setup_root_path
+  local active=0 has_token=0 dev="" meta=""
+  if is_enrolled_local; then
+    active=1
+  fi
+  if dev=$(root_luks_device 2>/dev/null) && [[ -n $dev ]]; then
+    if meta=$(luks_json_metadata "$dev" 2>/dev/null); then
+      if [[ -n $(luks_omarchy_tpm2_slots "$meta" 2>/dev/null || true) ]]; then
+        has_token=1
+      fi
+    elif [[ -z $TEST_ROOT ]]; then
+      echo "Could not read LUKS2 header on $dev to verify TPM2 disk unlock." >&2
+      return 1
+    fi
+  fi
+
+  if (( active == 0 && has_token == 0 )); then
+    return 0
+  fi
+
+  if (( active )) && enroll_locked "$(desired_pcrs)" >/dev/null 2>&1; then
+    return 0
+  fi
+
+  if remove_locked >/dev/null 2>&1; then
+    echo "Warning: could not update TPM2 disk unlock, so TPM2 disk unlock was turned off. Re-enable it under Setup > Security > TPM2." >&2
+    return 0
+  fi
+
+  echo "Could not update or turn off TPM2 disk unlock. Run omarchy-drive-password again to finish." >&2
+  return 1
 }
 
 is_enrolled_local() {
@@ -996,6 +954,15 @@ case "${1:-}" in
       exit 1
     fi
     with_lock remove_locked
+    exit
+    ;;
+  __rotate)
+    (($# == 1)) || usage
+    if [[ -z $TEST_ROOT ]] && (( EUID != 0 )); then
+      echo "omarchy-setup-security-tpm2: __rotate requires root." >&2
+      exit 1
+    fi
+    with_lock rotate_locked
     exit
     ;;
 esac
