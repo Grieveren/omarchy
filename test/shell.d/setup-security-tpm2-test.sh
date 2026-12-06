@@ -668,6 +668,69 @@ reset_fixture
 printf 'HOOKS=(base udev plymouth block encrypt filesystems)\n' >"$FAKE_ROOT/etc/mkinitcpio.conf"
 if run_cmd >/dev/null 2>&1; then fail "rejects legacy plymouth encrypt setup"; fi
 
+reset_fixture
+if TEST_BOOT_BACKEND=none run_cmd >/dev/null 2>&1; then fail "rejects unmanaged boot loader"; fi
+[[ -f $LUKS_DIR/slots/0 && ! -e $LUKS_DIR/slots/1 && ! -e $LUKS_DIR/slots/2 ]] ||
+  fail "unmanaged boot loader refusal leaves Keyslot 0 untouched"
+
+# Interrupted TPM2 password change (both old marked slot 2 and new unmarked
+# pending slot 3 exist): __settle verifies the kept password, marks slot 3,
+# retires old slot 2, clears tpm2.pending, and preserves recovery + user slots.
+reset_fixture
+printf '%s' "$TEST_RECOVERY_KEY" >"$LUKS_DIR/slots/1"
+cat >"$LUKS_DIR/tokens/0" <<'EOF'
+    "0":{
+      "type":"systemd-recovery",
+      "keyslots":["1"]
+    }
+EOF
+rm -f "$LUKS_DIR/slots/0"
+printf 'tpm2-sealed-old-pin' >"$LUKS_DIR/slots/2"
+cat >"$LUKS_DIR/tokens/1" <<'EOF'
+    "1":{
+      "type":"systemd-tpm2",
+      "keyslots":["2"],
+      "tpm2-pcrs":[7],
+      "tpm2-pin":true
+    }
+EOF
+cat >"$LUKS_DIR/tokens/2" <<'EOF'
+    "2":{
+      "type":"omarchy-tpm2",
+      "keyslots":["2"]
+    }
+EOF
+printf 'tpm2-sealed-new-pin' >"$LUKS_DIR/slots/3"
+cat >"$LUKS_DIR/tokens/3" <<'EOF'
+    "3":{
+      "type":"systemd-tpm2",
+      "keyslots":["3"],
+      "tpm2-pcrs":[7],
+      "tpm2-pin":true
+    }
+EOF
+printf 'user-pin' >"$LUKS_DIR/slots/6"
+cat >"$LUKS_DIR/tokens/4" <<'EOF'
+    "4":{
+      "type":"systemd-tpm2",
+      "keyslots":["6"],
+      "tpm2-pcrs":[7],
+      "tpm2-pin":true
+    }
+EOF
+cat >"$FAKE_ROOT/var/lib/omarchy/tpm2.pending" <<'EOF'
+DEVICE_UUID=11111111-2222-3333-4444-555555555555
+PRE_PIN_SLOTS=2 6
+EOF
+printf 'new-pin\0' | run_cmd __settle || fail "__settle completes interrupted TPM2 rekey"
+[[ ! -e $LUKS_DIR/slots/2 && -f $LUKS_DIR/slots/3 && -f $LUKS_DIR/slots/1 && -f $LUKS_DIR/slots/6 ]] ||
+  fail "__settle retires old slot 2, keeps new slot 3, and preserves recovery + user slots"
+[[ ! -e $FAKE_ROOT/var/lib/omarchy/tpm2.pending ]] || fail "__settle clears tpm2.pending"
+printf 'new-pin\0' | run_cmd __verify || fail "__settle marks kept slot 3 so __verify accepts new-pin"
+if printf 'old-pin\0' | run_cmd __verify; then
+  fail "old-pin must no longer unlock after __settle"
+fi
+
 # Interrupted enrollment (power cut after systemd-cryptenroll, before omarchy-tpm2 marker):
 # tpm2.pending lets __rotate clean up the unmarked slot while preserving user slot 6.
 reset_fixture
@@ -785,7 +848,8 @@ pass "prerequisites, LUKS1 safety, pending crash journal, and deterministic lock
 ans_tmp="$test_tmp/answer"
 mkdir -p "$ans_tmp/run" "$ans_tmp/bin" "$ans_tmp/dev"
 touch "$ans_tmp/plugin.so" "$ans_tmp/dev/tpmrm0"
-sed -e "s|/run/omarchy-splash|$ans_tmp/run|g" \
+sed -e "1s|#!/usr/bin/ash|#!/bin/sh|" \
+    -e "s|/run/omarchy-splash|$ans_tmp/run|g" \
     -e "s|/dev/tpmrm\*|$ans_tmp/dev/tpmrm*|g" \
     "$ROOT/default/splash/answer" >"$ans_tmp/answer"
 chmod +x "$ans_tmp/answer"
@@ -902,3 +966,28 @@ wait "$rpid"
 [[ $(<"$ans_tmp/res5") == ".5 0" ]] || fail "bare passphrase slot still works as fallback when present" "$(<"$ans_tmp/res5")"
 (( $(wc -l <"$ANS_LOG") == 2 )) || fail "bare passphrase fallback tries TPM2 then Keyslot 0" "$(<"$ANS_LOG")"
 pass "boot splash answer handles TPM2-only fast-path, typo retry, recovery-key bypass, and bare fallback"
+
+# 3e. Console fallback (plymouth ask-for-password when splash is unavailable or
+# dismissed via Escape) routes through answer --console so TPM2-only drives
+# still unlock with the normal passphrase or 256-bit recovery key.
+sed -e "s|/run/omarchy-splash|$ans_tmp/run|g" \
+    -e "s|/usr/lib/omarchy-splash/stop|true|g" \
+    -e "s|/dev/mapper|$ans_tmp/mapper|g" \
+    "$ROOT/default/splash/plymouth" >"$ans_tmp/plymouth"
+chmod +x "$ans_tmp/plymouth"
+mkdir -p "$ans_tmp/mapper"
+
+ANS_LOG="$ans_tmp/calls-console-tpm2.log"
+: >"$ANS_LOG"
+printf 'my-disk-passphrase\n' | PATH="$ans_tmp/bin:$PATH" OMARCHY_SPLASH_ANSWER="$ans_tmp/answer" OMARCHY_TPM2_TOKEN_PLUGIN="$ans_tmp/plugin.so" ANS_LOG="$ANS_LOG" \
+  sh "$ans_tmp/plymouth" ask-for-password --number-of-tries=1 --command="cryptsetup open --type luks --key-file=- /dev/nvme0n1p2 root" ||
+  fail "console fallback unlocks TPM2-only drive with normal disk password"
+grep -q -- '--token-only --token-id=1' "$ANS_LOG" || fail "console fallback targets Omarchy TPM2 token" "$(<"$ANS_LOG")"
+
+ANS_LOG="$ans_tmp/calls-console-rk.log"
+: >"$ANS_LOG"
+printf '%s\n' "$TEST_RECOVERY_KEY" | PATH="$ans_tmp/bin:$PATH" OMARCHY_SPLASH_ANSWER="$ans_tmp/answer" OMARCHY_TPM2_TOKEN_PLUGIN="$ans_tmp/plugin.so" ANS_LOG="$ANS_LOG" TEST_TPM2_FAIL=1 \
+  sh "$ans_tmp/plymouth" ask-for-password --number-of-tries=1 --command="cryptsetup open --type luks --key-file=- /dev/nvme0n1p2 root" ||
+  fail "console fallback unlocks TPM2-only drive with recovery key"
+(( $(wc -l <"$ANS_LOG") == 1 )) || fail "console fallback recovery key bypasses TPM2" "$(<"$ANS_LOG")"
+pass "console fallback unlocks TPM2-only drives via TPM2+PIN and recovery key"

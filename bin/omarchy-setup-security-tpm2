@@ -575,6 +575,25 @@ enroll_locked() (
   fi
   if [[ $hook == "sd-encrypt" ]]; then
     prev_cmdline=$(omarchy-boot-cmdline get "$CMDLINE_GROUP" 2>/dev/null || true)
+    local planned_cmdline
+    planned_cmdline=$(sd_encrypt_luks_options "$uuid")
+    if [[ $prev_cmdline != "$planned_cmdline" ]]; then
+      local backends
+      if ! backends=$(omarchy-boot-backend --managed) || [[ -z $backends || $backends == "none" ]]; then
+        echo "TPM2 disk unlock requires a boot loader whose boot images Omarchy manages." >&2
+        return 1
+      fi
+    fi
+  else
+    local planned_dropin
+    planned_dropin=$(mkinitcpio_dropin_body)
+    if (( had_dropin == 0 )) || [[ $prev_dropin != "$planned_dropin" ]]; then
+      local backends
+      if ! backends=$(omarchy-boot-backend --managed) || [[ -z $backends || $backends == "none" ]]; then
+        echo "TPM2 disk unlock requires a boot loader whose boot images Omarchy manages." >&2
+        return 1
+      fi
+    fi
   fi
 
   cleanup_enroll() {
@@ -1057,6 +1076,75 @@ verify_recovery_locked() (
   return 2
 )
 
+# Settle an interrupted TPM2 password change: verify the entered passphrase
+# opens one of Omarchy's managed (marked or pending) TPM2 PIN slots, ensure
+# that slot is marked, retire every other managed TPM2 slot so only one
+# password unlocks the drive, and refresh state. Returns 0 on success, 2 on
+# wrong passphrase, 1 on device/retirement error.
+settle_tpm2_locked() (
+  setup_root_path
+  local secret="" _unused=""
+  read_two_secrets secret _unused
+  [[ -n $secret ]] || return 2
+
+  local dev uuid meta pending_out="" _slot
+  dev=$(root_luks_device) || return 1
+  [[ -n $dev ]] || return 1
+  uuid=$(lsblk -dno UUID "$dev" 2>/dev/null || true)
+  [[ -n $uuid ]] || return 1
+  meta=$(luks_json_metadata "$dev") || return 1
+
+  local -a marked_slots=() managed_slots=()
+  while read -r _slot; do
+    if [[ -n $_slot && " ${marked_slots[*]:-} " != *" $_slot "* ]]; then
+      marked_slots+=("$_slot")
+      managed_slots+=("$_slot")
+    fi
+  done < <(luks_omarchy_tpm2_slots "$meta")
+  pending_out=$(pending_unmarked_slots "$uuid" "$meta") || return 1
+  while read -r _slot; do
+    if [[ -n $_slot && " ${managed_slots[*]:-} " != *" $_slot "* ]]; then
+      managed_slots+=("$_slot")
+    fi
+  done <<<"$pending_out"
+  (( ${#managed_slots[@]} > 0 )) || return 1
+
+  local tid slot pcrs kept_slot="" kept_pcrs=""
+  while read -r tid slot pcrs; do
+    [[ -n $tid && -n $slot ]] || continue
+    [[ " ${managed_slots[*]} " == *" $slot "* ]] || continue
+    if printf '%s' "$secret" | cryptsetup open --test-passphrase --token-only --token-id="$tid" "$dev" >/dev/null 2>&1; then
+      kept_slot=$slot
+      kept_pcrs=$pcrs
+    fi
+  done < <(luks_tpm2_pin_tokens "$meta")
+  secret=""
+  [[ -n $kept_slot ]] || return 2
+
+  if [[ " ${marked_slots[*]:-} " != *" $kept_slot "* ]]; then
+    luks_mark_omarchy_tpm2_slot "$dev" "$kept_slot" || return 1
+  fi
+
+  local s
+  for s in "${managed_slots[@]}"; do
+    [[ $s != "$kept_slot" ]] || continue
+    if ! systemd-cryptenroll --wipe-slot="$s" "$dev" >/dev/null 2>&1; then
+      echo "Could not retire previous Omarchy TPM2 key slot $s on $dev." >&2
+      return 1
+    fi
+  done
+  luks_prune_omarchy_tpm2_tokens "$dev"
+  rm -f -- "$PENDING_FILE"
+
+  local hook=""
+  if read_state && [[ -n $STATE_HOOK ]]; then
+    hook=$STATE_HOOK
+  else
+    hook=$(detect_initramfs_hook "$(resolve_mkinitcpio_hooks)")
+  fi
+  write_state "$uuid" "$kept_slot" "$kept_pcrs" "$hook" || return 1
+)
+
 # Change the TPM2 PIN passphrase on a TPM2-only root drive while preserving the
 # live PCR policy from the LUKS2 header (never a potentially stale state file).
 # Stdin: <current>\0<new>\0
@@ -1462,6 +1550,15 @@ case "${1:-}" in
       exit 1
     fi
     with_lock rekey_tpm2_locked
+    exit
+    ;;
+  __settle)
+    (($# == 1)) || usage
+    if [[ -z $TEST_ROOT ]] && (( EUID != 0 )); then
+      echo "omarchy-setup-security-tpm2: __settle requires root." >&2
+      exit 1
+    fi
+    with_lock settle_tpm2_locked
     exit
     ;;
   __rotate)
