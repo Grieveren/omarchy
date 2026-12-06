@@ -484,6 +484,10 @@ stage_luks_rekey() {
   device=$(luks_device) || fail "encrypted install, but no usable cryptdevice= in /proc/cmdline"
   [[ -e $device ]] || fail "LUKS device $device not found"
 
+  if "$OMARCHY_PATH/bin/omarchy-setup-security-tpm2" --active 2>/dev/null; then
+    fail "TPM2 disk unlock is active. Turn it off first under Setup > Security > TPM2 before running a factory reset."
+  fi
+
   echo
   gum style "$(omarchy-i18n reset.confirmPassphrase)"
   local current

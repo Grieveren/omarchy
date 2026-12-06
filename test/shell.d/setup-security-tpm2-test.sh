@@ -152,20 +152,24 @@ case "$action" in
     token_only=0
     token_id=""
     token_type=""
+    key_slot=""
     for arg in "$@"; do
       case "$arg" in
         --token-only) token_only=1 ;;
         --token-id=*) token_id=${arg#--token-id=} ;;
         --token-type=*) token_type=${arg#--token-type=} ;;
+        --key-slot=*) key_slot=${arg#--key-slot=} ;;
       esac
     done
-    # Also support two-argument `--token-type passphrase-only`
+    # Also support two-argument `--token-type passphrase-only` / `--key-slot <n>`
     prev=""
     for arg in "$@"; do
       if [[ $prev == "--token-type" ]]; then
         token_type=$arg
       elif [[ $prev == "--token-id" ]]; then
         token_id=$arg
+      elif [[ $prev == "--key-slot" ]]; then
+        key_slot=$arg
       fi
       prev=$arg
     done
@@ -188,6 +192,7 @@ case "$action" in
       for f in "$LUKS_DIR/slots"/*; do
         [[ -f $f ]] || continue
         s=$(basename "$f")
+        [[ -n $key_slot && $s != "$key_slot" ]] && continue
         val=$(<"$f")
         [[ $val == tpm2-sealed-* ]] && continue
         if [[ $entered == "$val" ]]; then
@@ -512,6 +517,28 @@ if run_cmd --active; then fail "declining recovery key confirmation rolls back a
   fail "declining recovery key confirmation keeps Keyslot 0 and wipes new recovery + TPM2 slots"
 pass "declining recovery key confirmation rolls back cleanly and keeps Keyslot 0 intact"
 
+# 2b2. Pre-existing recovery key (e.g. from an earlier interrupted setup) must be
+# verified before removing Keyslot 0; wrong key rolls back and keeps Keyslot 0.
+reset_fixture
+printf '%s' "$TEST_RECOVERY_KEY" >"$LUKS_DIR/slots/1"
+cat >"$LUKS_DIR/tokens/0" <<'EOF'
+    "0":{
+      "type":"systemd-recovery",
+      "keyslots":["1"]
+    }
+EOF
+if TEST_INPUT_SEQ="my-disk-passphrase,wrong-recovery-key" run_cmd >/dev/null 2>&1; then
+  fail "initial enable with pre-existing recovery key rejects wrong recovery key"
+fi
+[[ -f $LUKS_DIR/slots/0 && -f $LUKS_DIR/slots/1 && ! -e $LUKS_DIR/slots/2 ]] ||
+  fail "wrong pre-existing recovery key rolls back TPM2 and keeps Keyslot 0 and recovery slot"
+rm -f "$LOG_DIR/input-idx"
+TEST_INPUT_SEQ="my-disk-passphrase,$TEST_RECOVERY_KEY" run_cmd >/dev/null
+run_cmd --active || fail "verified pre-existing recovery key completes enable"
+[[ ! -e $LUKS_DIR/slots/0 && -f $LUKS_DIR/slots/1 && -f $LUKS_DIR/slots/2 ]] ||
+  fail "verified pre-existing recovery key removes Keyslot 0 and keeps recovery + TPM2 slots"
+pass "pre-existing recovery key requires verification before removing Keyslot 0"
+
 # 2c. Live TPM2 verification failure rolls back everything and preserves Keyslot 0.
 reset_fixture
 if TEST_TPM2_VERIFY_FAIL=1 run_cmd >/dev/null 2>&1; then
@@ -569,19 +596,22 @@ grep -q '^PCRS=7$' "$FAKE_ROOT/var/lib/omarchy/tpm2" || fail "re-enroll updates 
 pass "re-enroll updates PCR policy via recovery key while preserving recovery key and user TPM2 slots"
 
 # 2f. Password change on TPM2-only root (__verify + __rekey) rotates TPM2 PIN
-# without disturbing recovery key or rebuilding boot images.
+# without disturbing recovery key or rebuilding boot images, and preserves live
+# PCR 7 from the LUKS2 header even if the state file was rolled back to PCRS=.
 rebuilds_before=$(wc -l <"$LOG_DIR/rebuild.log")
+sed -i 's/^PCRS=7$/PCRS=/' "$FAKE_ROOT/var/lib/omarchy/tpm2"
 printf 'my-disk-passphrase\0' | run_cmd __verify || fail "__verify accepts valid TPM2 passphrase"
 if printf 'wrong-passphrase\0' | run_cmd __verify; then
   fail "__verify rejects wrong TPM2 passphrase"
 fi
 printf 'my-disk-passphrase\0rotated-passphrase\0' | run_cmd __rekey || fail "__rekey rotates TPM2 passphrase"
+grep -q '^PCRS=7$' "$FAKE_ROOT/var/lib/omarchy/tpm2" || fail "__rekey preserves live PCR 7 from LUKS2 header over stale state file"
 printf 'rotated-passphrase\0' | run_cmd __verify || fail "__verify accepts rotated TPM2 passphrase"
 if printf 'my-disk-passphrase\0' | run_cmd __verify; then
   fail "__verify rejects old passphrase after __rekey"
 fi
 (( $(wc -l <"$LOG_DIR/rebuild.log") == rebuilds_before )) || fail "__rekey does not rebuild boot images"
-pass "__verify and __rekey rotate TPM2-only root passphrase without touching recovery key or boot images"
+pass "__verify and __rekey rotate TPM2-only root passphrase while preserving live PCR 7"
 
 # 2g. Turning TPM2 OFF restores a verified standard Argon2id passphrase slot
 # BEFORE wiping Omarchy's TPM2 slot, preserving recovery key and user slots 5 & 6.
@@ -666,6 +696,37 @@ EOF
 printf 'new-pass\0' | run_cmd __rotate >/dev/null 2>&1
 [[ -f $LUKS_DIR/slots/0 && ! -e $LUKS_DIR/slots/2 && -f $LUKS_DIR/slots/6 && ! -e $FAKE_ROOT/var/lib/omarchy/tpm2.pending ]] ||
   fail "__rotate cleans up interrupted unmarked enrollment via tpm2.pending while preserving user slot 6"
+
+# Ambiguous tpm2.pending (>1 unmarked PIN slot beyond PRE_PIN_SLOTS) fails closed
+# without wiping either slot.
+reset_fixture
+printf 'tpm2-sealed-a\n' >"$LUKS_DIR/slots/2"
+cat >"$LUKS_DIR/tokens/2" <<'EOF'
+    "2":{
+      "type":"systemd-tpm2",
+      "keyslots":["2"],
+      "tpm2-pcrs":[7],
+      "tpm2-pin":true
+    }
+EOF
+printf 'tpm2-sealed-b\n' >"$LUKS_DIR/slots/3"
+cat >"$LUKS_DIR/tokens/3" <<'EOF'
+    "3":{
+      "type":"systemd-tpm2",
+      "keyslots":["3"],
+      "tpm2-pcrs":[7],
+      "tpm2-pin":true
+    }
+EOF
+cat >"$FAKE_ROOT/var/lib/omarchy/tpm2.pending" <<'EOF'
+DEVICE_UUID=11111111-2222-3333-4444-555555555555
+PRE_PIN_SLOTS=
+EOF
+if printf 'new-pass\0' | run_cmd __rotate >/dev/null 2>&1; then
+  fail "__rotate fails closed when tpm2.pending sees >1 unmarked PIN slots"
+fi
+[[ -f $LUKS_DIR/slots/2 && -f $LUKS_DIR/slots/3 ]] ||
+  fail "ambiguous tpm2.pending must not wipe either unmarked PIN slot"
 
 # Deterministic lock serialization test: wrap flock to signal when __rotate enters
 # flock, then publish enrollment before releasing the lock.

@@ -343,7 +343,15 @@ fi
 [[ -f $SLOTS_DIR/1 ]] || fail "last remaining LUKS slot stays intact"
 pass "disable refuses to revoke the last remaining LUKS key slot"
 
-# 7. Rejects non-LUKS root drives and unmanaged /crypto_keyfile.bin
+# 7. Rejects non-LUKS root drives, active TPM2 unlock, and unmanaged /crypto_keyfile.bin
+reset_fixture
+touch "$FAKE_ROOT/var/lib/omarchy/tpm2"
+if run_cmd 1 >/dev/null 2>&1; then
+  fail "refuses enabling passwordless login while TPM2 disk unlock is active"
+fi
+[[ ! -e $FAKE_ROOT/crypto_keyfile.bin && ! -e $LOG_DIR/luks-add-key-called ]] ||
+  fail "TPM2 active guard rejects before touching LUKS or keyfile"
+
 reset_fixture
 if TEST_UNENCRYPTED=1 run_cmd 1 >/dev/null 2>&1; then
   fail "non-LUKS root drive is rejected"

@@ -281,6 +281,17 @@ luks_omarchy_tpm2_token_id() {
   ' <<<"$meta" 2>/dev/null | head -n 1 || true
 }
 
+# Print the live PCR policy ("7", "", etc.) of the Omarchy-owned systemd-tpm2 PIN token.
+luks_omarchy_tpm2_pcrs() {
+  local meta=$1
+  jq -r '
+    ((.tokens // {}) | to_entries | map(select(.value.type == "omarchy-tpm2") | (.value.keyslots // [])[]) | unique) as $owned |
+    (.tokens // {}) | to_entries[] |
+    select(.value.type == "systemd-tpm2" and .value["tpm2-pin"] == true and (((.value.keyslots // [])[0] // "") as $s | ($owned | index($s)) != null)) |
+    ((.value["tpm2-pcrs"] // []) | map(tostring) | join("+"))
+  ' <<<"$meta" 2>/dev/null | head -n 1 || true
+}
+
 # Print keyslot IDs backed by a systemd-recovery token.
 luks_recovery_slots() {
   local meta=$1
@@ -388,13 +399,21 @@ pending_unmarked_slots() {
   done <"$PENDING_FILE"
   [[ -n $p_uuid && $p_uuid == "$uuid" ]] || return 0
 
+  local -a extra=()
   local _tid _slot _pcrs
   while read -r _tid _slot _pcrs; do
     [[ -n $_slot ]] || continue
-    if [[ " $p_pre " != *" $_slot "* ]]; then
-      printf '%s\n' "$_slot"
+    if [[ " $p_pre " != *" $_slot "* && " ${extra[*]:-} " != *" $_slot "* ]]; then
+      extra+=("$_slot")
     fi
   done < <(luks_tpm2_pin_tokens "$meta")
+
+  if (( ${#extra[@]} > 1 )); then
+    echo "Multiple unmarked TPM2 PIN slots (${extra[*]}) found after an interrupted enrollment; cannot determine ownership safely." >&2
+    return 1
+  elif (( ${#extra[@]} == 1 )); then
+    printf '%s\n' "${extra[0]}"
+  fi
 }
 
 mkinitcpio_dropin_body() {
@@ -534,9 +553,11 @@ enroll_locked() (
   while read -r _slot; do
     [[ -n $_slot && " ${owned_before[*]:-} " != *" $_slot "* ]] && owned_before+=("$_slot")
   done < <(luks_omarchy_tpm2_slots "$meta_before")
+  local pending_slots_out=""
+  pending_slots_out=$(pending_unmarked_slots "$uuid" "$meta_before") || return 1
   while read -r _slot; do
     [[ -n $_slot && " ${owned_before[*]:-} " != *" $_slot "* ]] && owned_before+=("$_slot")
-  done < <(pending_unmarked_slots "$uuid" "$meta_before")
+  done <<<"$pending_slots_out"
   while read -r _slot; do
     [[ -n $_slot ]] && existing_recovery_slots+=("$_slot")
   done < <(luks_recovery_slots "$meta_before")
@@ -879,13 +900,14 @@ remove_locked() (
   }
 
   local -a slots_to_wipe=()
-  local _slot
+  local _slot pending_slots_out=""
   while read -r _slot; do
     [[ -n $_slot && " ${slots_to_wipe[*]:-} " != *" $_slot "* ]] && slots_to_wipe+=("$_slot")
   done < <(luks_omarchy_tpm2_slots "$meta")
+  pending_slots_out=$(pending_unmarked_slots "$uuid" "$meta") || return 1
   while read -r _slot; do
     [[ -n $_slot && " ${slots_to_wipe[*]:-} " != *" $_slot "* ]] && slots_to_wipe+=("$_slot")
-  done < <(pending_unmarked_slots "$uuid" "$meta")
+  done <<<"$pending_slots_out"
 
   local existing_cmdline=""
   existing_cmdline=$(omarchy-boot-cmdline get "$CMDLINE_GROUP" 2>/dev/null || true)
@@ -1011,8 +1033,33 @@ verify_tpm2_locked() (
   fi
 )
 
-# Change the TPM2 PIN passphrase on a TPM2-only root drive without disturbing
-# the recovery key or boot images. Stdin: <current>\0<new>\0
+# Verify a recovery key opens a systemd-recovery slot on the root drive.
+# Returns 0 if valid, 2 if wrong key, 1 on setup/device error.
+verify_recovery_locked() (
+  setup_root_path
+  local secret="" _unused=""
+  read_two_secrets secret _unused
+  [[ -n $secret ]] || return 2
+
+  local dev meta slot
+  dev=$(root_luks_device) || return 1
+  [[ -n $dev ]] || return 1
+  meta=$(luks_json_metadata "$dev") || return 1
+
+  while read -r slot; do
+    [[ -n $slot ]] || continue
+    if printf '%s' "$secret" | cryptsetup open --test-passphrase --token-type passphrase-only --key-slot "$slot" --key-file=- "$dev" >/dev/null 2>&1; then
+      secret=""
+      return 0
+    fi
+  done < <(luks_recovery_slots "$meta")
+  secret=""
+  return 2
+)
+
+# Change the TPM2 PIN passphrase on a TPM2-only root drive while preserving the
+# live PCR policy from the LUKS2 header (never a potentially stale state file).
+# Stdin: <current>\0<new>\0
 rekey_tpm2_locked() (
   setup_root_path
   local current="" new_pin=""
@@ -1022,9 +1069,12 @@ rekey_tpm2_locked() (
     return 1
   fi
 
-  local pcrs=""
-  if read_state; then
-    pcrs=$STATE_PCRS
+  local dev meta pcrs=""
+  dev=$(root_luks_device) || return 1
+  [[ -n $dev ]] || return 1
+  meta=$(luks_json_metadata "$dev") || return 1
+  if [[ -n $(luks_omarchy_tpm2_token_id "$meta") ]]; then
+    pcrs=$(luks_omarchy_tpm2_pcrs "$meta")
   else
     pcrs=$(desired_pcrs)
   fi
@@ -1040,7 +1090,7 @@ rekey_tpm2_locked() (
 # first enrollment never leaves an old-passphrase TPM2 slot behind.
 rotate_locked() {
   setup_root_path
-  local active=0 has_token=0 dev="" ver="" uuid="" meta=""
+  local active=0 has_token=0 dev="" ver="" uuid="" meta="" pending_out=""
   if is_enrolled_local; then
     active=1
   fi
@@ -1051,8 +1101,8 @@ rotate_locked() {
     else
       uuid=$(lsblk -dno UUID "$dev" 2>/dev/null || true)
       if meta=$(luks_json_metadata "$dev" 2>/dev/null); then
-        if [[ -n $(luks_omarchy_tpm2_slots "$meta" 2>/dev/null || true) ]] ||
-          [[ -n $(pending_unmarked_slots "$uuid" "$meta" 2>/dev/null || true) ]]; then
+        pending_out=$(pending_unmarked_slots "$uuid" "$meta") || return 1
+        if [[ -n $(luks_omarchy_tpm2_slots "$meta" 2>/dev/null || true) ]] || [[ -n $pending_out ]]; then
           has_token=1
         fi
       elif [[ -z $TEST_ROOT ]]; then
@@ -1266,6 +1316,22 @@ do_enable_flow() {
       echo "Aborted. Standard passphrase unlock was kept."
       return 0
     fi
+  elif (( reenroll == 0 )); then
+    # A recovery key was already enrolled on the drive (e.g. from an earlier
+    # interrupted setup or manual enrollment). Require proof that the user has
+    # it saved before removing the standard passphrase slot.
+    echo ""
+    echo "A 256-bit recovery key is already enrolled on this drive."
+    local existing_rk="" rk_rc=0
+    existing_rk=$(prompt_passphrase "Enter your existing recovery key to confirm you have it saved") || rk_rc=$?
+    if (( rk_rc != 0 )) || ! printf '%s\0' "$existing_rk" | run_privileged __verify_recovery >/dev/null 2>&1; then
+      existing_rk=""
+      echo ""
+      echo "Could not verify the existing recovery key. Rolling back — keeping your standard passphrase slot intact..." >&2
+      run_privileged __rollback_enroll "" >/dev/null 2>&1 || true
+      return 1
+    fi
+    existing_rk=""
   fi
 
   run_privileged __wipe_passphrase || exit $?
@@ -1378,6 +1444,15 @@ case "${1:-}" in
       exit 1
     fi
     with_lock verify_tpm2_locked
+    exit
+    ;;
+  __verify_recovery)
+    (($# == 1)) || usage
+    if [[ -z $TEST_ROOT ]] && (( EUID != 0 )); then
+      echo "omarchy-setup-security-tpm2: __verify_recovery requires root." >&2
+      exit 1
+    fi
+    with_lock verify_recovery_locked
     exit
     ;;
   __rekey)
