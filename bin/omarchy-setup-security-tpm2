@@ -1,10 +1,10 @@
 #!/bin/bash
 
-# omarchy:summary=Enable or disable TPM2-accelerated disk unlock
-# omarchy:args=[--on|--off|--disable|--active|--status|--sync]
+# omarchy:summary=Enable or disable hardware-bound TPM2 disk unlock
+# omarchy:args=[--on|--off|--disable|--active|--status]
 # omarchy:requires-sudo=true
 
-# Passphrases live in variables; never trace them.
+# Passphrases and recovery keys live in variables; never trace them.
 set +x
 set -euo pipefail
 
@@ -21,6 +21,7 @@ fi
 readonly MKINITCPIO_DROPIN="${TEST_ROOT}/etc/mkinitcpio.conf.d/99-omarchy-security-tpm2.conf"
 readonly STATE_DIR="${TEST_ROOT}/var/lib/omarchy"
 readonly STATE_FILE="${STATE_DIR}/tpm2"
+readonly PENDING_FILE="${STATE_DIR}/tpm2.pending"
 readonly LOCK_FILE="${TEST_ROOT}/run/lock/omarchy-security-tpm2.lock"
 readonly CMDLINE_GROUP="omarchy-security-tpm2"
 readonly PROC_CMDLINE="${TEST_ROOT:+${TEST_ROOT}/proc/cmdline}"
@@ -33,7 +34,7 @@ readonly PASSWORDLESS_STATE="${TEST_ROOT}/var/lib/omarchy/passwordless-login"
 readonly PASSWORDLESS_DROPIN="${TEST_ROOT}/etc/mkinitcpio.conf.d/99-omarchy-passwordless-login.conf"
 
 usage() {
-  echo "Usage: omarchy-setup-security-tpm2 [--on|--off|--disable|--active|--status|--sync]" >&2
+  echo "Usage: omarchy-setup-security-tpm2 [--on|--off|--disable|--active|--status]" >&2
   exit 2
 }
 
@@ -143,9 +144,9 @@ detect_initramfs_hook() {
   fi
 }
 
-# Build the rd.luks.options parameter for an sd-encrypt root volume while
-# preserving any existing options in /proc/cmdline or crypttab (systemd treats
-# a UUID-specific rd.luks.options= parameter as replacing prior options).
+# Build the rd.luks.options parameter for an sd-encrypt root volume following
+# systemd-cryptsetup-generator(8) precedence (UUID-scoped cmdline > crypttab >
+# global cmdline) and last-wins semantics for repeated options at the same level.
 sd_encrypt_luks_options() {
   local uuid=$1
   local -a uuid_opts=() crypttab_opts=() global_opts=() opts=()
@@ -178,12 +179,14 @@ sd_encrypt_luks_options() {
         local tok_uuid=${prefix#luks-}
         [[ ${tok_uuid,,} == "${uuid,,}" || ${tok_uuid//-/} == "${uuid//-/}" ]] || continue
         had_uuid_opt=1
+        uuid_opts=()
         existing=${val#*=}
         IFS=',' read -ra _parts <<<"$existing"
         for opt in "${_parts[@]}"; do
           append_opt_to uuid_opts "$opt"
         done
       else
+        global_opts=()
         IFS=',' read -ra _parts <<<"$val"
         for opt in "${_parts[@]}"; do
           append_opt_to global_opts "$opt"
@@ -199,6 +202,7 @@ sd_encrypt_luks_options() {
       [[ -n $name && $name != \#* ]] || continue
       if [[ $devspec == "UUID=$uuid" || $devspec == "/dev/disk/by-uuid/$uuid" ]]; then
         had_crypttab_entry=1
+        crypttab_opts=()
         IFS=',' read -ra _parts <<<"${c_opts:-}"
         for opt in "${_parts[@]}"; do
           append_opt_to crypttab_opts "$opt"
@@ -208,8 +212,6 @@ sd_encrypt_luks_options() {
     (( had_crypttab_entry )) && break
   done
 
-  # Follow systemd-cryptsetup-generator(8) precedence:
-  # UUID-scoped rd.luks.options > crypttab entry > global rd.luks.options.
   if (( had_uuid_opt )); then
     opts=("${uuid_opts[@]}")
   elif (( had_crypttab_entry )); then
@@ -237,7 +239,6 @@ tpm2_pin_enroll_mode() {
   fi
 }
 
-# Inspect LUKS2 header information from `cryptsetup luksDump`.
 luks_version() {
   local dev=$1 dump
   dump=$(cryptsetup luksDump "$dev" 2>/dev/null) || return 1
@@ -249,153 +250,224 @@ luks_json_metadata() {
   cryptsetup luksDump --dump-json-metadata "$dev" 2>/dev/null
 }
 
-# Print all systemd-tpm2 tokens with `tpm2-pin: true` from LUKS2 JSON metadata.
-# Each line: "<token_id> <keyslot> <pcrs>" (where pcrs may be empty).
+# Print lines "<token_id> <slot> <pcrs>" for every systemd-tpm2 PIN token.
 luks_tpm2_pin_tokens() {
   local meta=$1
   jq -r '
-    (.tokens // {}) | to_entries[]
-    | select(.value.type == "systemd-tpm2" and .value["tpm2-pin"] == true and ((.value.keyslots // []) | length) > 0)
-    | "\(.key) \(.value.keyslots[0]) \((.value["tpm2-pcrs"] // []) | map(tostring) | join("+"))"
-  ' <<<"$meta"
+    (.tokens // {}) | to_entries[] |
+    select(.value.type == "systemd-tpm2" and .value["tpm2-pin"] == true) |
+    "\(.key) \((.value.keyslots // [""])[0]) \((.value["tpm2-pcrs"] // []) | map(tostring) | join("+"))"
+  ' <<<"$meta" 2>/dev/null || true
 }
 
-# Print LUKS2 keyslots owned by Omarchy (marked with an `omarchy-tpm2` token in
-# the LUKS2 header so ownership survives root snapshot rollbacks without ever
-# touching independently enrolled user TPM2 PIN or non-PIN slots).
+# Print keyslot IDs marked as Omarchy-owned via our LUKS2 "omarchy-tpm2" token.
 luks_omarchy_tpm2_slots() {
   local meta=$1
   jq -r '
-    ([(.tokens // {})[] | select(.type == "omarchy-tpm2") | (.keyslots // [])[]] | unique) as $owned
-    | [(.tokens // {})[]
-        | select(.type == "systemd-tpm2" and .["tpm2-pin"] == true)
-        | (.keyslots // [])[]
-        | select(. as $s | ($owned | index($s)) != null)]
-    | unique[]
-  ' <<<"$meta"
+    (.tokens // {}) | to_entries[] |
+    select(.value.type == "omarchy-tpm2") |
+    (.value.keyslots // [])[]
+  ' <<<"$meta" 2>/dev/null || true
+}
+
+# Print the token ID of the first Omarchy-owned systemd-tpm2 PIN token.
+luks_omarchy_tpm2_token_id() {
+  local meta=$1
+  jq -r '
+    ((.tokens // {}) | to_entries | map(select(.value.type == "omarchy-tpm2") | (.value.keyslots // [])[]) | unique) as $owned |
+    (.tokens // {}) | to_entries[] |
+    select(.value.type == "systemd-tpm2" and .value["tpm2-pin"] == true and (((.value.keyslots // [])[0] // "") as $s | ($owned | index($s)) != null)) |
+    .key
+  ' <<<"$meta" 2>/dev/null | head -n 1 || true
+}
+
+# Print keyslot IDs backed by a systemd-recovery token.
+luks_recovery_slots() {
+  local meta=$1
+  jq -r '
+    (.tokens // {}) | to_entries[] |
+    select(.value.type == "systemd-recovery") |
+    (.value.keyslots // [])[]
+  ' <<<"$meta" 2>/dev/null || true
+}
+
+# Print bare passphrase keyslot IDs (keyslots not referenced by ANY token —
+# automatically excludes systemd-tpm2, systemd-recovery, systemd-fido2, etc.).
+luks_passphrase_slots() {
+  local meta=$1
+  jq -r '
+    ((.tokens // {}) | to_entries | map(.value.keyslots // []) | add // [] | unique) as $tok_slots |
+    (.keyslots // {}) | keys[] |
+    select(. as $s | ($tok_slots | index($s)) == null)
+  ' <<<"$meta" 2>/dev/null || true
 }
 
 luks_mark_omarchy_tpm2_slot() {
   local dev=$1 slot=$2
-  printf '{"type":"omarchy-tpm2","keyslots":["%s"]}\n' "$slot" | cryptsetup token import "$dev" >/dev/null
+  printf '{"type":"omarchy-tpm2","keyslots":["%s"]}\n' "$slot" |
+    cryptsetup token import "$dev" >/dev/null
 }
 
+# Remove any orphaned "omarchy-tpm2" marker tokens whose keyslots are empty.
 luks_prune_omarchy_tpm2_tokens() {
-  local dev=$1 meta tok_id
-  meta=$(luks_json_metadata "$dev") || return 0
-  while read -r tok_id; do
-    [[ -n $tok_id ]] || continue
-    cryptsetup token remove --token-id "$tok_id" "$dev" >/dev/null 2>&1 || true
+  local dev=$1 meta tid
+  meta=$(luks_json_metadata "$dev" 2>/dev/null) || return 0
+  while read -r tid; do
+    [[ -n $tid ]] || continue
+    cryptsetup token remove --token-id "$tid" "$dev" >/dev/null 2>&1 || true
   done < <(jq -r '
-    (.tokens // {}) | to_entries[]
-    | select(.value.type == "omarchy-tpm2" and ((.value.keyslots // []) | length) == 0)
-    | .key
-  ' <<<"$meta")
+    (.tokens // {}) | to_entries[] |
+    select(.value.type == "omarchy-tpm2" and ((.value.keyslots // []) | length) == 0) |
+    .key
+  ' <<<"$meta" 2>/dev/null || true)
 }
 
-# Print enabled LUKS2 keyslots NOT referenced by any token (passphrase slots only).
-luks_passphrase_slots() {
-  local meta=$1
-  jq -r '
-    ([(.tokens // {})[] | (.keyslots // [])[]] | unique) as $tok
-    | (.keyslots // {}) | keys[] | select(. as $k | ($tok | index($k)) == null)
-  ' <<<"$meta"
+write_atomic_file() {
+  local path=$1 mode=$2 content=$3
+  local dir=${path%/*} tmp
+  mkdir -p "$dir"
+  tmp=$(mktemp "${path}.tmp.XXXXXX")
+  chmod "$mode" "$tmp"
+  printf '%s' "$content" >"$tmp"
+  mv -f -- "$tmp" "$path"
 }
 
-STATE_UUID=""
-STATE_SLOT=""
-STATE_PCRS=""
-STATE_HOOK=""
+write_state() {
+  local uuid=$1 slot=$2 pcrs=$3 hook=$4
+  local body
+  body=$(printf 'DEVICE_UUID=%s\nKEY_SLOT=%s\nPCRS=%s\nINITRAMFS_HOOK=%s\n' "$uuid" "$slot" "$pcrs" "$hook")
+  write_atomic_file "$STATE_FILE" 0644 "${body}"$'\n'
+}
 
 read_state() {
   STATE_UUID=""
   STATE_SLOT=""
   STATE_PCRS=""
   STATE_HOOK=""
-
   [[ -f $STATE_FILE && ! -L $STATE_FILE ]] || return 1
-  if [[ -z $TEST_ROOT ]]; then
-    local owner
-    owner=$(stat -Lc '%u' -- "$STATE_FILE" 2>/dev/null) || return 1
-    [[ $owner == "0" ]] || return 1
-  fi
 
-  local key value
-  while IFS='=' read -r key value || [[ -n $key ]]; do
+  local line key val
+  while IFS= read -r line; do
+    [[ $line == *=* ]] || continue
+    key=${line%%=*}
+    val=${line#*=}
     case "$key" in
-      DEVICE_UUID) STATE_UUID=$value ;;
-      KEY_SLOT) STATE_SLOT=$value ;;
-      PCRS) STATE_PCRS=$value ;;
-      INITRAMFS_HOOK) STATE_HOOK=$value ;;
+      DEVICE_UUID) STATE_UUID=$val ;;
+      KEY_SLOT) STATE_SLOT=$val ;;
+      PCRS) STATE_PCRS=$val ;;
+      INITRAMFS_HOOK) STATE_HOOK=$val ;;
     esac
   done <"$STATE_FILE"
 
-  [[ -n $STATE_UUID && -n $STATE_SLOT ]]
+  [[ -n $STATE_UUID && $STATE_SLOT =~ ^[0-9]+$ ]]
 }
 
-write_atomic_file() {
-  local dest=$1 mode=$2 content=$3
-  local dir=${dest%/*} stage
-  mkdir -p "$dir"
-  stage=$(mktemp "${dir}/.${dest##*/}.new.XXXXXX")
-  printf '%s' "$content" >"$stage"
-  chmod "$mode" "$stage"
-  [[ -n $TEST_ROOT ]] || chown root:root "$stage"
-  mv -Tf -- "$stage" "$dest"
-}
-
-write_state() {
-  local uuid=$1 slot=$2 pcrs=$3 hook=$4
+# Pre-enrollment crash journal: records existing PIN slots before calling
+# systemd-cryptenroll so an interrupted enrollment (e.g. power loss before
+# luks_mark_omarchy_tpm2_slot) can still be identified and cleaned up without
+# touching user-created TPM2 tokens.
+write_pending() {
+  local uuid=$1 pre_slots=$2
   local body
-  body=$(printf 'DEVICE_UUID=%s\nKEY_SLOT=%s\nPCRS=%s\nINITRAMFS_HOOK=%s\n' \
-    "$uuid" "$slot" "$pcrs" "$hook")
-  write_atomic_file "$STATE_FILE" 0644 "${body}"$'\n'
+  body=$(printf 'DEVICE_UUID=%s\nPRE_PIN_SLOTS=%s\n' "$uuid" "$pre_slots")
+  write_atomic_file "$PENDING_FILE" 0644 "${body}"$'\n'
+}
+
+pending_unmarked_slots() {
+  local uuid=$1 meta=$2
+  [[ -f $PENDING_FILE && ! -L $PENDING_FILE ]] || return 0
+  local p_uuid="" p_pre="" line key val
+  while IFS= read -r line; do
+    [[ $line == *=* ]] || continue
+    key=${line%%=*}
+    val=${line#*=}
+    case "$key" in
+      DEVICE_UUID) p_uuid=$val ;;
+      PRE_PIN_SLOTS) p_pre=$val ;;
+    esac
+  done <"$PENDING_FILE"
+  [[ -n $p_uuid && $p_uuid == "$uuid" ]] || return 0
+
+  local _tid _slot _pcrs
+  while read -r _tid _slot _pcrs; do
+    [[ -n $_slot ]] || continue
+    if [[ " $p_pre " != *" $_slot "* ]]; then
+      printf '%s\n' "$_slot"
+    fi
+  done < <(luks_tpm2_pin_tokens "$meta")
 }
 
 mkinitcpio_dropin_body() {
   cat <<'EOF'
 # Managed by omarchy-setup-security-tpm2.
+# Bundles the systemd-tpm2 cryptsetup token plugin, TPM2 libraries, and kernel
+# TPM drivers into the initramfs so the boot splash unlocks via TPM2+PIN.
 if [[ " ${HOOKS[*]:-} " == *" encrypt "* ]]; then
-  BINARIES+=(
-    /usr/lib/cryptsetup/libcryptsetup-token-systemd-tpm2.so
-    /usr/lib/libtss2-esys.so.0
-    /usr/lib/libtss2-rc.so.0
-    /usr/lib/libtss2-mu.so.0
-    /usr/lib/libtss2-tcti-device.so.0
-    /usr/lib/libtss2-tctildr.so.0
-  )
-  for _omarchy_tpm_mod in /sys/class/tpm/tpm*/device/driver/module /sys/class/tpmrm/tpmrm*/device/device/driver/module; do
-    [[ -e $_omarchy_tpm_mod ]] || continue
-    _omarchy_tpm_name=$(basename "$(readlink -f "$_omarchy_tpm_mod")")
-    if [[ " ${MODULES[*]:-} " != *" $_omarchy_tpm_name "* ]] &&
-      [[ $(modinfo -k "${KERNELVERSION:-$(uname -r)}" -F filename "$_omarchy_tpm_name" 2>/dev/null) == /* ]]; then
-      MODULES+=("$_omarchy_tpm_name")
+  for _omarchy_tpm_mod in tpm_tis tpm_crb tpm_tis_spi; do
+    if modinfo -n "$_omarchy_tpm_mod" >/dev/null 2>&1; then
+      MODULES+=("$_omarchy_tpm_mod")
     fi
   done
-  unset _omarchy_tpm_mod _omarchy_tpm_name
+  for _omarchy_tpm_dir in /sys/class/tpm/tpm*; do
+    [[ -e $_omarchy_tpm_dir ]] || continue
+    _omarchy_tpm_drv=$(basename "$(readlink -f "$_omarchy_tpm_dir/device/driver/module" 2>/dev/null)" 2>/dev/null || true)
+    if [[ -n $_omarchy_tpm_drv ]] && modinfo -n "$_omarchy_tpm_drv" >/dev/null 2>&1; then
+      MODULES+=("$_omarchy_tpm_drv")
+    fi
+  done
+  for _omarchy_tpm_bin in \
+    /usr/lib/cryptsetup/libcryptsetup-token-systemd-tpm2.so \
+    /usr/lib/libtss2-tcti-device.so.0 \
+    /usr/lib/libtss2-tcti-device.so \
+    /usr/lib/libtss2-mu.so.0 \
+    /usr/lib/libtss2-esys.so.0 \
+    /usr/lib/libtss2-rc.so.0 \
+    /usr/lib/libtss2-sys.so.1; do
+    if [[ -e $_omarchy_tpm_bin ]]; then
+      BINARIES+=("$_omarchy_tpm_bin")
+    fi
+  done
+  if command -v unshare >/dev/null 2>&1; then
+    BINARIES+=(unshare)
+  fi
+  unset _omarchy_tpm_mod _omarchy_tpm_dir _omarchy_tpm_drv _omarchy_tpm_bin
 fi
 EOF
 }
 
 install_mkinitcpio_dropin() {
-  local body
-  body=$(mkinitcpio_dropin_body)
-  write_atomic_file "$MKINITCPIO_DROPIN" 0644 "${body}"$'\n'
+  write_atomic_file "$MKINITCPIO_DROPIN" 0644 "$(mkinitcpio_dropin_body)"$'\n'
 }
 
 format_pcr_policy() {
-  if [[ -n $1 ]]; then
-    echo "PCR $1 (Secure Boot bound)"
+  local pcrs=$1
+  if [[ -n $pcrs ]]; then
+    echo "PCR ${pcrs} (Secure Boot bound)"
   else
     echo "None (TPM hardware lockout only)"
   fi
 }
 
-# Read a null-delimited disk passphrase from stdin, enroll it into TPM2 via
-# CREDENTIALS_DIRECTORY (never argv or exported env), configure initramfs /
-# cmdline, and rebuild boot images with full rollback on error.
+# Read up to two NUL-delimited secrets from stdin into $1 and $2.
+read_two_secrets() {
+  local -n _s1=$1 _s2=$2
+  _s1=""
+  _s2=""
+  IFS= read -r -d '' _s1 || true
+  IFS= read -r -d '' _s2 || true
+}
+
+# Enroll (or re-enroll) TPM2+PIN + ensure a 256-bit recovery key exists,
+# live-verify the new TPM2 token unlocks $dev, update initramfs/cmdline, and
+# rebuild boot images with full rollback on any error.
+#
+# Args: <pcrs> <unlock_mode: passphrase|tpm2|recovery>
+# Stdin: <unlock_secret>\0[<new_pin>\0]
+# Stdout (when a new recovery key was created):
+#   RECOVERY_KEY=<71-char modhex key>
+#   RECOVERY_SLOT=<slot>
 enroll_locked() (
-  local pcrs=$1
+  local pcrs=$1 unlock_mode=$2
   setup_root_path
 
   if ! has_tpm2_device; then
@@ -404,61 +476,47 @@ enroll_locked() (
   fi
 
   if passwordless_login_active; then
-    echo "Passwordless login is currently active. Disable it first with:" >&2
-    echo "  omarchy-setup-security-passwordless-login --disable" >&2
+    echo "Passwordless login is currently active. Disable it first under Setup > Security > Passwordless Login." >&2
     return 1
   fi
 
-  local dev uuid hook version
+  local unlock_secret="" new_pin=""
+  read_two_secrets unlock_secret new_pin
+  if [[ -z $new_pin ]]; then
+    new_pin=$unlock_secret
+  fi
+  if [[ -z $unlock_secret || -z $new_pin ]]; then
+    echo "Disk passphrase cannot be empty." >&2
+    return 1
+  fi
+
+  local dev uuid ver
   dev=$(root_luks_device) || {
-    echo "Could not determine the root LUKS device." >&2
+    echo "Could not determine the encrypted root device." >&2
     return 1
   }
   if [[ -z $dev ]]; then
-    echo "Your root drive is not encrypted with LUKS. TPM2 unlock only applies to LUKS2 encrypted disks." >&2
+    echo "Root filesystem is not on an encrypted LUKS device." >&2
     return 1
   fi
 
-  version=$(luks_version "$dev") || {
-    echo "Could not read LUKS header on $dev." >&2
-    return 1
-  }
-  if [[ $version != "2" ]]; then
-    echo "TPM2 unlock requires LUKS2 encryption (found LUKS version ${version:-unknown} on $dev)." >&2
+  ver=$(luks_version "$dev" || true)
+  if [[ $ver != "2" ]]; then
+    echo "TPM2 disk unlock requires LUKS2 (detected LUKS${ver:- unknown} on $dev)." >&2
     return 1
   fi
 
-  uuid=$(lsblk -dno UUID "$dev") && [[ -n $uuid ]] || {
-    echo "Could not read the UUID of $dev." >&2
+  uuid=$(lsblk -dno UUID "$dev" 2>/dev/null || true)
+  if [[ -z $uuid ]]; then
+    echo "Could not read LUKS UUID for $dev." >&2
     return 1
-  }
-  local resolved_hooks
+  fi
+
+  local resolved_hooks hook
   resolved_hooks=$(resolve_mkinitcpio_hooks)
   hook=$(detect_initramfs_hook "$resolved_hooks")
-
-  if [[ $hook == "encrypt" && " $resolved_hooks " == *" plymouth "* && " $resolved_hooks " != *" omarchy-splash "* ]]; then
-    echo "TPM2 disk unlock with the encrypt hook requires Omarchy's boot splash (omarchy-splash), not legacy Plymouth." >&2
-    return 1
-  fi
-
-  local backends
-  if ! backends=$(omarchy-boot-backend --managed) || [[ -z $backends || $backends == "none" ]]; then
-    echo "TPM2 unlock requires a boot loader whose boot images Omarchy manages." >&2
-    return 1
-  fi
-
-  local passphrase=""
-  IFS= read -r -d '' passphrase || true
-
-  if [[ -z $passphrase ]]; then
-    echo "Disk encryption passphrase cannot be empty." >&2
-    return 1
-  fi
-
-  # Verify the passphrase against a real passphrase slot (never via tokens)
-  # before touching the TPM or LUKS header.
-  if ! printf '%s' "$passphrase" | cryptsetup open --test-passphrase --token-type passphrase-only --key-file - "$dev" >/dev/null 2>&1; then
-    echo "Incorrect disk encryption passphrase." >&2
+  if [[ $hook == "encrypt" && -n $resolved_hooks && " $resolved_hooks " != *" omarchy-splash "* ]]; then
+    echo "TPM2 disk unlock with the encrypt hook requires Omarchy's boot splash (omarchy-splash hook)." >&2
     return 1
   fi
 
@@ -468,7 +526,7 @@ enroll_locked() (
     return 1
   }
 
-  local -a existing_pin_slots=() owned_before=()
+  local -a existing_pin_slots=() owned_before=() existing_recovery_slots=()
   local _tid _slot _pcrs
   while read -r _tid _slot _pcrs; do
     [[ -n $_slot && " ${existing_pin_slots[*]:-} " != *" $_slot "* ]] && existing_pin_slots+=("$_slot")
@@ -476,8 +534,15 @@ enroll_locked() (
   while read -r _slot; do
     [[ -n $_slot && " ${owned_before[*]:-} " != *" $_slot "* ]] && owned_before+=("$_slot")
   done < <(luks_omarchy_tpm2_slots "$meta_before")
+  while read -r _slot; do
+    [[ -n $_slot && " ${owned_before[*]:-} " != *" $_slot "* ]] && owned_before+=("$_slot")
+  done < <(pending_unmarked_slots "$uuid" "$meta_before")
+  while read -r _slot; do
+    [[ -n $_slot ]] && existing_recovery_slots+=("$_slot")
+  done < <(luks_recovery_slots "$meta_before")
 
-  local cred_dir="" new_slot="" enroll_started=0 dropin_written=0 cmdline_written=0 state_written=0
+  local cred_dir="" new_slot="" new_recovery_slot="" generated_recovery_key=""
+  local enroll_started=0 dropin_written=0 cmdline_written=0 state_written=0
   local had_dropin=0 had_state=0 prev_dropin="" prev_state="" prev_cmdline=""
   if [[ -f $MKINITCPIO_DROPIN ]]; then
     had_dropin=1
@@ -515,6 +580,10 @@ enroll_locked() (
         systemd-cryptenroll --wipe-slot="$new_slot" "$dev" >/dev/null 2>&1 || true
         luks_prune_omarchy_tpm2_tokens "$dev"
       fi
+      if [[ -n $new_recovery_slot ]]; then
+        systemd-cryptenroll --wipe-slot="$new_recovery_slot" "$dev" >/dev/null 2>&1 || true
+      fi
+      rm -f -- "$PENDING_FILE"
       if (( dropin_written )); then
         if (( had_dropin )); then
           write_atomic_file "$MKINITCPIO_DROPIN" 0644 "${prev_dropin}"$'\n' >/dev/null 2>&1 || true
@@ -548,19 +617,58 @@ enroll_locked() (
   mkdir -p "$CRED_BASE"
   cred_dir=$(mktemp -d "${CRED_BASE}/.omarchy-tpm2-cred.XXXXXX")
   chmod 0700 "$cred_dir"
+  local -a unlock_args=()
   (
     umask 0177
-    printf '%s' "$passphrase" >"$cred_dir/cryptenroll.passphrase"
-    printf '%s' "$passphrase" >"$cred_dir/cryptenroll.new-tpm2-pin"
+    if [[ $unlock_mode == "tpm2" ]]; then
+      printf '%s' "$unlock_secret" >"$cred_dir/cryptenroll.tpm2-pin"
+    else
+      printf '%s' "$unlock_secret" >"$cred_dir/cryptenroll.passphrase"
+    fi
+    printf '%s' "$new_pin" >"$cred_dir/cryptenroll.new-tpm2-pin"
   )
-  # Scrub plaintext secret from shell variable immediately after writing
-  # into the RAM-backed credential directory.
-  passphrase=""
+  unlock_secret=""
+  new_pin=""
+
+  if [[ $unlock_mode == "tpm2" ]]; then
+    unlock_args=(--unlock-tpm2-device=auto)
+  fi
+
+  # Step 1: Ensure a 256-bit recovery key exists before removing Keyslot 0.
+  if (( ${#existing_recovery_slots[@]} == 0 )); then
+    local rk_stderr_file rk_stdout="" rk_err=""
+    rk_stderr_file=$(mktemp "${cred_dir}/rk-err.XXXXXX")
+    if ! rk_stdout=$(CREDENTIALS_DIRECTORY="$cred_dir" systemd-cryptenroll "${unlock_args[@]}" --recovery-key "$dev" 2>"$rk_stderr_file"); then
+      cat "$rk_stderr_file" >&2
+      return 1
+    fi
+    rk_err=$(<"$rk_stderr_file")
+    rm -f -- "$rk_stderr_file"
+    generated_recovery_key=$(tr -d '[:space:]' <<<"$rk_stdout")
+    if [[ -z $generated_recovery_key ]]; then
+      echo "Could not capture generated recovery key from systemd-cryptenroll." >&2
+      return 1
+    fi
+    if [[ $rk_err =~ [Kk]ey[[:space:]]+slot[[:space:]]+([0-9]+) ]]; then
+      new_recovery_slot=${BASH_REMATCH[1]}
+    else
+      local meta_rk
+      meta_rk=$(luks_json_metadata "$dev" 2>/dev/null || true)
+      new_recovery_slot=$(luks_recovery_slots "$meta_rk" | head -n 1 || true)
+    fi
+    if [[ -z $new_recovery_slot ]]; then
+      echo "Could not locate newly enrolled recovery key slot on $dev." >&2
+      return 1
+    fi
+  fi
+
+  # Step 2: Record pre-enroll PIN slots journal, then enroll new TPM2+PIN slot.
+  write_pending "$uuid" "${existing_pin_slots[*]:-}" || return 1
 
   local pin_mode
   pin_mode=$(tpm2_pin_enroll_mode)
-
   local -a enroll_args=(
+    "${unlock_args[@]}"
     --tpm2-device=auto
     --tpm2-pcrs="$pcrs"
     --tpm2-with-pin="$pin_mode"
@@ -576,10 +684,7 @@ enroll_locked() (
     new_slot=${BASH_REMATCH[1]}
   fi
 
-  rm -rf -- "$cred_dir"
-  cred_dir=""
-
-  local meta_after enrolled_pcrs=""
+  local meta_after new_tpm2_tid="" enrolled_pcrs=""
   meta_after=$(luks_json_metadata "$dev") || {
     echo "Could not read LUKS2 JSON metadata on $dev after enrollment." >&2
     return 1
@@ -588,17 +693,19 @@ enroll_locked() (
     [[ -n $_slot ]] || continue
     if [[ -n $new_slot ]]; then
       if [[ $_slot == "$new_slot" ]]; then
+        new_tpm2_tid=$_tid
         enrolled_pcrs=$_pcrs
         break
       fi
     elif [[ " ${existing_pin_slots[*]:-} " != *" $_slot "* ]]; then
       new_slot=$_slot
+      new_tpm2_tid=$_tid
       enrolled_pcrs=$_pcrs
       break
     fi
   done < <(luks_tpm2_pin_tokens "$meta_after")
 
-  if [[ -z $new_slot ]]; then
+  if [[ -z $new_slot || -z $new_tpm2_tid ]]; then
     echo "TPM2 token was not found in the LUKS2 header after enrollment." >&2
     return 1
   fi
@@ -607,7 +714,19 @@ enroll_locked() (
     echo "Could not record Omarchy ownership token for slot $new_slot on $dev." >&2
     return 1
   }
+  rm -f -- "$PENDING_FILE"
 
+  # Step 3: Live-verify that the newly enrolled TPM2+PIN token actually unlocks
+  # $dev before updating boot images or touching any existing keyslot.
+  if ! cryptsetup open --test-passphrase --token-only --token-id="$new_tpm2_tid" "$dev" <"$cred_dir/cryptenroll.new-tpm2-pin" >/dev/null 2>&1; then
+    echo "Newly enrolled TPM2 slot $new_slot failed live unlock verification on $dev." >&2
+    return 1
+  fi
+
+  rm -rf -- "$cred_dir"
+  cred_dir=""
+
+  # Step 4: Install initramfs/cmdline config, save state, rebuild boot images.
   local need_rebuild=0
   if [[ $hook == "sd-encrypt" ]]; then
     local desired_cmdline
@@ -631,30 +750,100 @@ enroll_locked() (
   state_written=1
 
   if (( need_rebuild )); then
-    echo "Rebuilding boot images..."
-    omarchy-boot-rebuild || return 1
+    echo "Rebuilding boot images..." >&2
+    omarchy-boot-rebuild >&2 || return 1
   fi
 
-  # Disarm rollback before retiring previous Omarchy-owned TPM2-PIN slots:
-  # the new slot, ownership marker, state file, and boot images are now live.
+  # Disarm rollback before retiring previous Omarchy-owned TPM2-PIN slots.
   trap - EXIT HUP INT TERM
 
   local s retire_failed=0
   for s in "${owned_before[@]}"; do
     [[ $s != "$new_slot" ]] || continue
-    if ! systemd-cryptenroll --wipe-slot="$s" "$dev"; then
+    if ! systemd-cryptenroll --wipe-slot="$s" "$dev" >/dev/null 2>&1; then
       echo "Could not retire previous Omarchy TPM2 key slot $s on $dev." >&2
       retire_failed=1
     fi
   done
   luks_prune_omarchy_tpm2_tokens "$dev"
+
+  if [[ -n $generated_recovery_key ]]; then
+    printf 'RECOVERY_KEY=%s\n' "$generated_recovery_key"
+    printf 'RECOVERY_SLOT=%s\n' "$new_recovery_slot"
+  fi
   (( retire_failed == 0 ))
 )
 
-remove_locked() {
+# Wipe bare human passphrase slots ONLY after confirming BOTH an Omarchy-owned
+# TPM2 PIN slot AND a 256-bit recovery key slot are present in the LUKS2 header.
+wipe_passphrase_locked() {
   setup_root_path
-  local dev="" had_state=0
+  local dev meta
+  dev=$(root_luks_device) || {
+    echo "Could not locate root LUKS device." >&2
+    return 1
+  }
+  meta=$(luks_json_metadata "$dev") || {
+    echo "Could not read LUKS2 header on $dev." >&2
+    return 1
+  }
 
+  local tpm_tid recovery_slot
+  tpm_tid=$(luks_omarchy_tpm2_token_id "$meta")
+  recovery_slot=$(luks_recovery_slots "$meta" | head -n 1 || true)
+  if [[ -z $tpm_tid || -z $recovery_slot ]]; then
+    echo "Refusing to remove passphrase slot: both an Omarchy TPM2 token and a recovery key must be enrolled first." >&2
+    return 1
+  fi
+
+  local slot
+  while read -r slot; do
+    [[ -n $slot ]] || continue
+    systemd-cryptenroll --wipe-slot="$slot" "$dev" || return 1
+  done < <(luks_passphrase_slots "$meta")
+}
+
+# Roll back an initial enrollment when the user declines after viewing the
+# recovery key (Keyslot 0 is still intact).
+rollback_initial_enroll_locked() {
+  local recovery_slot=${1:-}
+  setup_root_path
+  local dev meta
+  dev=$(root_luks_device) || return 1
+  meta=$(luks_json_metadata "$dev") || return 1
+
+  local -a passphrase_slots=()
+  mapfile -t passphrase_slots < <(luks_passphrase_slots "$meta")
+  if (( ${#passphrase_slots[@]} < 1 )); then
+    echo "Cannot roll back: no standard passphrase key slot remains on $dev." >&2
+    return 1
+  fi
+
+  if [[ -n $recovery_slot && $recovery_slot =~ ^[0-9]+$ ]]; then
+    systemd-cryptenroll --wipe-slot="$recovery_slot" "$dev" >/dev/null 2>&1 || true
+  fi
+  remove_locked none
+}
+
+# Remove Omarchy TPM2 disk unlock. When no bare passphrase slot remains on $dev,
+# restores a standard Argon2id passphrase slot first and live-verifies it before
+# wiping the TPM2 slot.
+#
+# Args: <unlock_mode: tpm2|recovery|none>
+# Stdin (when unlock_mode != none): <unlock_secret>\0<new_passphrase>\0
+remove_locked() (
+  local unlock_mode=${1:-none}
+  setup_root_path
+
+  local unlock_secret="" new_passphrase=""
+  if [[ $unlock_mode != "none" ]]; then
+    read_two_secrets unlock_secret new_passphrase
+    if [[ -z $new_passphrase ]]; then
+      new_passphrase=$unlock_secret
+    fi
+  fi
+
+  local dev="" had_state=0
   if read_state; then
     had_state=1
   fi
@@ -670,38 +859,102 @@ remove_locked() {
       echo "Could not locate root LUKS device to verify or remove TPM2 slot." >&2
       return 1
     fi
+    rm -f -- "$PENDING_FILE"
     return 0
   fi
+
+  local ver
+  ver=$(luks_version "$dev" || true)
+  if [[ $ver != "2" ]]; then
+    rm -f -- "$STATE_FILE" "$PENDING_FILE" "$MKINITCPIO_DROPIN"
+    return 0
+  fi
+
+  local uuid=""
+  uuid=$(lsblk -dno UUID "$dev" 2>/dev/null || true)
 
   meta=$(luks_json_metadata "$dev") || {
     echo "Could not read LUKS2 header on $dev; TPM2 slot could not be verified or removed." >&2
     return 1
   }
 
-  # Reconcile directly against Omarchy-owned marker tokens in the LUKS2 header
-  # so snapshot rollbacks never leave stale Omarchy PIN slots behind while
-  # never wiping independently enrolled user TPM2 PIN or non-PIN slots.
   local -a slots_to_wipe=()
   local _slot
   while read -r _slot; do
     [[ -n $_slot && " ${slots_to_wipe[*]:-} " != *" $_slot "* ]] && slots_to_wipe+=("$_slot")
   done < <(luks_omarchy_tpm2_slots "$meta")
+  while read -r _slot; do
+    [[ -n $_slot && " ${slots_to_wipe[*]:-} " != *" $_slot "* ]] && slots_to_wipe+=("$_slot")
+  done < <(pending_unmarked_slots "$uuid" "$meta")
 
   local existing_cmdline=""
   existing_cmdline=$(omarchy-boot-cmdline get "$CMDLINE_GROUP" 2>/dev/null || true)
 
   if (( had_state == 0 && ${#slots_to_wipe[@]} == 0 )) && [[ ! -e $MKINITCPIO_DROPIN && -z $existing_cmdline ]]; then
     luks_prune_omarchy_tpm2_tokens "$dev"
+    rm -f -- "$PENDING_FILE"
     return 0
   fi
+
+  local cred_dir=""
+  cleanup_remove() {
+    if [[ -n $cred_dir && -d $cred_dir ]]; then
+      rm -rf -- "$cred_dir"
+    fi
+  }
+  trap cleanup_remove EXIT
 
   if (( ${#slots_to_wipe[@]} > 0 )); then
     local -a passphrase_slots=()
     mapfile -t passphrase_slots < <(luks_passphrase_slots "$meta")
+
     if (( ${#passphrase_slots[@]} < 1 )); then
-      echo "Refusing to turn off TPM2 because no passphrase key slot remains on $dev." >&2
-      return 1
+      if [[ $unlock_mode == "none" || -z $unlock_secret || -z $new_passphrase ]]; then
+        echo "No standard passphrase key slot remains on $dev; provide credentials to restore passphrase unlock before removing TPM2." >&2
+        return 3
+      fi
+
+      mkdir -p "$CRED_BASE"
+      cred_dir=$(mktemp -d "${CRED_BASE}/.omarchy-tpm2-cred.XXXXXX")
+      chmod 0700 "$cred_dir"
+      (
+        umask 0177
+        if [[ $unlock_mode == "tpm2" ]]; then
+          printf '%s' "$unlock_secret" >"$cred_dir/cryptenroll.tpm2-pin"
+        else
+          printf '%s' "$unlock_secret" >"$cred_dir/cryptenroll.passphrase"
+        fi
+        printf '%s' "$new_passphrase" >"$cred_dir/cryptenroll.new-passphrase"
+      )
+      unlock_secret=""
+      new_passphrase=""
+
+      local -a add_args=(--password)
+      if [[ $unlock_mode == "tpm2" ]]; then
+        add_args=(--unlock-tpm2-device=auto --password)
+      fi
+
+      CREDENTIALS_DIRECTORY="$cred_dir" systemd-cryptenroll "${add_args[@]}" "$dev" >/dev/null || {
+        echo "Could not restore a standard passphrase key slot on $dev." >&2
+        return 1
+      }
+
+      if ! cryptsetup open --test-passphrase --token-type passphrase-only --key-file=- "$dev" <"$cred_dir/cryptenroll.new-passphrase" >/dev/null 2>&1; then
+        echo "Restored passphrase key slot failed verification on $dev; keeping TPM2 active." >&2
+        return 1
+      fi
+
+      rm -rf -- "$cred_dir"
+      cred_dir=""
+
+      meta=$(luks_json_metadata "$dev") || return 1
+      mapfile -t passphrase_slots < <(luks_passphrase_slots "$meta")
+      if (( ${#passphrase_slots[@]} < 1 )); then
+        echo "Refusing to turn off TPM2 because no passphrase key slot was found after restore." >&2
+        return 1
+      fi
     fi
+
     local slot_id
     for slot_id in "${slots_to_wipe[@]}"; do
       systemd-cryptenroll --wipe-slot="$slot_id" "$dev" || return 1
@@ -716,7 +969,7 @@ remove_locked() {
   fi
 
   if omarchy-boot-cmdline unset "$CMDLINE_GROUP" >/dev/null 2>&1; then
-    if [[ $STATE_HOOK == "sd-encrypt" ]]; then
+    if [[ $STATE_HOOK == "sd-encrypt" || -n $existing_cmdline ]]; then
       need_rebuild=1
     fi
   fi
@@ -730,28 +983,82 @@ remove_locked() {
     omarchy-boot-rebuild || return 1
   fi
 
-  rm -f -- "$STATE_FILE"
-}
+  rm -f -- "$STATE_FILE" "$PENDING_FILE"
+)
 
-# Atomically check under LOCK_FILE whether TPM2 is enrolled locally or still has
-# an omarchy-tpm2 ownership marker on the root LUKS2 header. Serializing this
-# check under the same lock as enroll_locked prevents a password change from
-# returning early while a concurrent first enrollment is sealing the old
-# passphrase.
+# Verify a passphrase against the Omarchy-owned TPM2 PIN token on the root drive.
+# Returns 0 if valid, 2 if wrong passphrase, 1 on setup/device error.
+verify_tpm2_locked() (
+  setup_root_path
+  local secret="" _unused=""
+  read_two_secrets secret _unused
+  [[ -n $secret ]] || return 2
+
+  local dev meta tid
+  dev=$(root_luks_device) || return 1
+  [[ -n $dev ]] || return 1
+  meta=$(luks_json_metadata "$dev") || return 1
+  tid=$(luks_omarchy_tpm2_token_id "$meta")
+  [[ -n $tid ]] || return 1
+
+  local rc=0
+  printf '%s' "$secret" | cryptsetup open --test-passphrase --token-only --token-id="$tid" "$dev" >/dev/null 2>&1 || rc=$?
+  secret=""
+  if (( rc == 0 )); then
+    return 0
+  else
+    return 2
+  fi
+)
+
+# Change the TPM2 PIN passphrase on a TPM2-only root drive without disturbing
+# the recovery key or boot images. Stdin: <current>\0<new>\0
+rekey_tpm2_locked() (
+  setup_root_path
+  local current="" new_pin=""
+  read_two_secrets current new_pin
+  if [[ -z $current || -z $new_pin ]]; then
+    echo "Current and new passphrases are required." >&2
+    return 1
+  fi
+
+  local pcrs=""
+  if read_state; then
+    pcrs=$STATE_PCRS
+  else
+    pcrs=$(desired_pcrs)
+  fi
+
+  printf '%s\0%s\0' "$current" "$new_pin" | enroll_locked "$pcrs" tpm2 >/dev/null
+  current=""
+  new_pin=""
+  wipe_passphrase_locked
+)
+
+# Called by omarchy-drive-password after changing a bare passphrase slot on a
+# non-TPM2 root. Serialized under LOCK_FILE so an interrupted or concurrent
+# first enrollment never leaves an old-passphrase TPM2 slot behind.
 rotate_locked() {
   setup_root_path
-  local active=0 has_token=0 dev="" meta=""
+  local active=0 has_token=0 dev="" ver="" uuid="" meta=""
   if is_enrolled_local; then
     active=1
   fi
   if dev=$(root_luks_device 2>/dev/null) && [[ -n $dev ]]; then
-    if meta=$(luks_json_metadata "$dev" 2>/dev/null); then
-      if [[ -n $(luks_omarchy_tpm2_slots "$meta" 2>/dev/null || true) ]]; then
-        has_token=1
+    ver=$(luks_version "$dev" 2>/dev/null || true)
+    if [[ $ver != "2" ]]; then
+      (( active == 0 )) && return 0
+    else
+      uuid=$(lsblk -dno UUID "$dev" 2>/dev/null || true)
+      if meta=$(luks_json_metadata "$dev" 2>/dev/null); then
+        if [[ -n $(luks_omarchy_tpm2_slots "$meta" 2>/dev/null || true) ]] ||
+          [[ -n $(pending_unmarked_slots "$uuid" "$meta" 2>/dev/null || true) ]]; then
+          has_token=1
+        fi
+      elif [[ -z $TEST_ROOT ]]; then
+        echo "Could not read LUKS2 header on $dev to verify TPM2 disk unlock." >&2
+        return 1
       fi
-    elif [[ -z $TEST_ROOT ]]; then
-      echo "Could not read LUKS2 header on $dev to verify TPM2 disk unlock." >&2
-      return 1
     fi
   fi
 
@@ -759,16 +1066,12 @@ rotate_locked() {
     return 0
   fi
 
-  if (( active )) && enroll_locked "$(desired_pcrs)" >/dev/null 2>&1; then
+  if remove_locked none >/dev/null 2>&1; then
+    echo "Warning: cleared stale TPM2 disk unlock state after password change. Re-enable it under Setup > Security > TPM2." >&2
     return 0
   fi
 
-  if remove_locked >/dev/null 2>&1; then
-    echo "Warning: could not update TPM2 disk unlock, so TPM2 disk unlock was turned off. Re-enable it under Setup > Security > TPM2." >&2
-    return 0
-  fi
-
-  echo "Could not update or turn off TPM2 disk unlock. Run omarchy-drive-password again to finish." >&2
+  echo "Could not clear stale TPM2 disk unlock state. Run omarchy-drive-password again to finish." >&2
   return 1
 }
 
@@ -816,13 +1119,27 @@ run_with_spinner() {
 }
 
 prompt_passphrase() {
+  local header=${1:-"Enter your disk encryption passphrase"}
   local passphrase=""
-  passphrase=$(gum input --password --header "Enter your disk encryption passphrase") || return 130
+  passphrase=$(gum input --password --header "$header") || return 130
   if [[ -z $passphrase ]]; then
-    echo "Disk encryption passphrase cannot be empty." >&2
+    echo "Passphrase cannot be empty." >&2
     return 1
   fi
   printf '%s' "$passphrase"
+}
+
+print_recovery_key_box() {
+  local rk=$1
+  echo ""
+  printf '\033[1;33mSave your 256-bit recovery key\033[0m\n'
+  echo ""
+  printf '  \033[1m%s\033[0m\n' "$rk"
+  echo ""
+  echo "Store this key somewhere safe (password manager or written down)."
+  echo "It is shown once and is the ONLY way to unlock your drive if a firmware"
+  echo "update changes PCR 7, you move the drive, or the TPM is cleared."
+  echo ""
 }
 
 print_status() {
@@ -836,7 +1153,7 @@ print_status() {
     echo "  • LUKS2 key slot : ${STATE_SLOT}"
     echo "  • PCR policy     : $(format_pcr_policy "$STATE_PCRS")"
     echo "  • Secure Boot    : ${sb_label}"
-    echo "  • Fallback       : Automatic (your same passphrase unlocks Keyslot 0 if TPM2 is unavailable)"
+    echo "  • Protection     : Hardware-bound (passphrase slot removed; 256-bit recovery key enrolled)"
     if secure_boot_enabled && [[ -z $STATE_PCRS ]]; then
       echo ""
       printf '\033[33mNote:\033[0m Secure Boot is now enabled, but TPM2 is not yet bound to PCR 7.\n'
@@ -861,13 +1178,16 @@ do_enable_flow() {
 
   if (( reenroll == 0 )); then
     printf '\033[1mTPM2 Disk Unlock\033[0m\n'
-    echo "Accelerate and harden disk unlock using your existing disk passphrase"
-    echo "backed by your TPM 2.0 chip's hardware dictionary-attack lockout."
+    echo "Bind disk encryption to this computer's TPM 2.0 chip using your existing"
+    echo "disk passphrase for faster (~370ms) and hardware-protected unlock."
     echo ""
-    echo "  • Uses your existing disk passphrase — no second password or PIN to remember."
-    echo "  • Automatically falls back to Keyslot 0 if you update firmware or move the drive."
+    echo "  • Removes the standard passphrase key slot from your drive — moving the"
+    echo "    drive to another computer or clearing the TPM loses access without"
+    echo "    your recovery key."
+    echo "  • Generates a 256-bit recovery key (shown once) to save before finishing."
     if [[ -n $pcrs ]]; then
       echo "  • Secure Boot is active — bound to PCR 7 against boot tampering."
+      echo "    Firmware or Secure Boot updates may require your recovery key to re-enroll."
     else
       echo "  • Secure Boot is off — PCR 7 won't be bound (hardware lockout still applies)."
       echo "    You can enable Secure Boot anytime under Setup > Security > Secure Boot."
@@ -889,9 +1209,25 @@ do_enable_flow() {
 
   ensure_sudo
 
-  local passphrase="" rc=0
-  passphrase=$(prompt_passphrase) || rc=$?
+  local passphrase="" recovery_key="" unlock_mode="passphrase" rc=0
+  passphrase=$(prompt_passphrase "Enter your disk encryption passphrase") || rc=$?
   (( rc == 0 )) || exit "$rc"
+
+  if (( reenroll )); then
+    if printf '%s\0' "$passphrase" | run_privileged __verify >/dev/null 2>&1; then
+      unlock_mode="tpm2"
+    else
+      echo "Current TPM2 slot could not unlock (e.g., PCR 7 changed after a firmware update)."
+      recovery_key=$(prompt_passphrase "Enter your 256-bit recovery key to authorize re-enrollment") || rc=$?
+      (( rc == 0 )) || exit "$rc"
+      unlock_mode="recovery"
+    fi
+  fi
+
+  local out_file status=0
+  out_file=$(mktemp)
+  chmod 0600 "$out_file"
+  trap 'rm -f -- "$out_file"' RETURN
 
   local spin_title="Enabling TPM2 disk unlock and updating boot images (this can take a moment)..."
   if (( reenroll )); then
@@ -899,27 +1235,53 @@ do_enable_flow() {
   fi
 
   run_enroll_with_secret() {
-    printf '%s\0' "$passphrase" | run_privileged __enroll "$pcrs"
+    if [[ $unlock_mode == "recovery" ]]; then
+      printf '%s\0%s\0' "$recovery_key" "$passphrase" | run_privileged __enroll "$pcrs" recovery >"$out_file"
+    else
+      printf '%s\0%s\0' "$passphrase" "$passphrase" | run_privileged __enroll "$pcrs" "$unlock_mode" >"$out_file"
+    fi
   }
 
-  local status=0
   run_with_spinner "$spin_title" run_enroll_with_secret || status=$?
   passphrase=""
+  recovery_key=""
   (( status == 0 )) || exit "$status"
+
+  local new_rk="" new_rk_slot="" line
+  while IFS= read -r line; do
+    case "$line" in
+      RECOVERY_KEY=*) new_rk=${line#RECOVERY_KEY=} ;;
+      RECOVERY_SLOT=*) new_rk_slot=${line#RECOVERY_SLOT=} ;;
+    esac
+  done <"$out_file"
+  rm -f -- "$out_file"
+
+  if [[ -n $new_rk ]]; then
+    print_recovery_key_box "$new_rk"
+    new_rk=""
+    if ! gum confirm "I have saved my recovery key. Remove the standard passphrase slot now?"; then
+      echo ""
+      echo "Rolling back — keeping your standard passphrase slot intact..."
+      run_privileged __rollback_enroll "$new_rk_slot" >/dev/null 2>&1 || true
+      echo "Aborted. Standard passphrase unlock was kept."
+      return 0
+    fi
+  fi
+
+  run_privileged __wipe_passphrase || exit $?
 
   echo ""
   printf '\033[1;32mTPM2 disk unlock is active.\033[0m\n'
   echo "  • PCR policy : $(format_pcr_policy "$pcrs")"
-  echo "  • Passphrase : Your existing disk passphrase unlocks via TPM2 with automatic fallback."
+  echo "  • Protection : Hardware-bound TPM2 + PIN (standard passphrase slot removed)."
 }
 
 do_disable_flow() {
   local skip_confirm=${1:-0}
   if (( skip_confirm == 0 )); then
     echo ""
-    echo "Turning off TPM2 removes the TPM2 key slot from your drive so it unlocks"
-    echo "with your standard LUKS2 passphrase only (ideal before moving the drive"
-    echo "to another machine). Your disk passphrase stays intact."
+    echo "Turning off TPM2 restores a standard passphrase key slot on your drive"
+    echo "and removes the TPM2 key slot."
     echo ""
     if ! gum confirm "Turn off TPM2 disk unlock?"; then
       echo "Aborted. No changes made."
@@ -928,32 +1290,103 @@ do_disable_flow() {
   fi
 
   ensure_sudo
-  local status=0
-  run_with_spinner "Turning off TPM2 disk unlock and rebuilding boot images (this can take a moment)..." run_privileged __remove || status=$?
+
+  local passphrase="" recovery_key="" unlock_mode="none" rc=0 status=0
+  if ! is_enrolled_local; then
+    run_privileged __remove none >/dev/null 2>&1 || status=$?
+    if (( status == 0 )); then
+      echo ""
+      printf '\033[1;32mTPM2 disk unlock is off.\033[0m\n'
+      echo "Your disk will unlock using your standard LUKS2 passphrase slot."
+      return 0
+    elif (( status != 3 )); then
+      exit "$status"
+    fi
+  fi
+
+  passphrase=$(prompt_passphrase "Enter your disk encryption passphrase") || rc=$?
+  (( rc == 0 )) || exit "$rc"
+  if printf '%s\0' "$passphrase" | run_privileged __verify >/dev/null 2>&1; then
+    unlock_mode="tpm2"
+  else
+    echo "Current TPM2 slot could not unlock (e.g., PCR 7 changed after a firmware update)."
+    recovery_key=$(prompt_passphrase "Enter your 256-bit recovery key to restore passphrase unlock") || rc=$?
+    (( rc == 0 )) || exit "$rc"
+    unlock_mode="recovery"
+  fi
+
+  run_remove_with_secret() {
+    if [[ $unlock_mode == "recovery" ]]; then
+      printf '%s\0%s\0' "$recovery_key" "$passphrase" | run_privileged __remove recovery
+    else
+      printf '%s\0%s\0' "$passphrase" "$passphrase" | run_privileged __remove tpm2
+    fi
+  }
+
+  status=0
+  run_with_spinner "Turning off TPM2 disk unlock and rebuilding boot images (this can take a moment)..." run_remove_with_secret || status=$?
+  passphrase=""
+  recovery_key=""
   (( status == 0 )) || exit "$status"
   echo ""
   printf '\033[1;32mTPM2 disk unlock is off.\033[0m\n'
-  echo "Your disk will unlock using your standard LUKS2 passphrase slot only."
+  echo "Your disk will unlock using your standard LUKS2 passphrase slot."
 }
 
 # Internal privileged entrypoints (invoked via sudo or as root).
 case "${1:-}" in
   __enroll)
-    (($# == 2)) || usage
+    (($# == 3)) || usage
     if [[ -z $TEST_ROOT ]] && (( EUID != 0 )); then
       echo "omarchy-setup-security-tpm2: __enroll requires root." >&2
       exit 1
     fi
-    with_lock enroll_locked "$2"
+    with_lock enroll_locked "$2" "$3"
+    exit
+    ;;
+  __wipe_passphrase)
+    (($# == 1)) || usage
+    if [[ -z $TEST_ROOT ]] && (( EUID != 0 )); then
+      echo "omarchy-setup-security-tpm2: __wipe_passphrase requires root." >&2
+      exit 1
+    fi
+    with_lock wipe_passphrase_locked
+    exit
+    ;;
+  __rollback_enroll)
+    (($# == 2)) || usage
+    if [[ -z $TEST_ROOT ]] && (( EUID != 0 )); then
+      echo "omarchy-setup-security-tpm2: __rollback_enroll requires root." >&2
+      exit 1
+    fi
+    with_lock rollback_initial_enroll_locked "$2"
     exit
     ;;
   __remove)
-    (($# == 1)) || usage
+    (($# == 2)) || usage
     if [[ -z $TEST_ROOT ]] && (( EUID != 0 )); then
       echo "omarchy-setup-security-tpm2: __remove requires root." >&2
       exit 1
     fi
-    with_lock remove_locked
+    with_lock remove_locked "$2"
+    exit
+    ;;
+  __verify)
+    (($# == 1)) || usage
+    if [[ -z $TEST_ROOT ]] && (( EUID != 0 )); then
+      echo "omarchy-setup-security-tpm2: __verify requires root." >&2
+      exit 1
+    fi
+    with_lock verify_tpm2_locked
+    exit
+    ;;
+  __rekey)
+    (($# == 1)) || usage
+    if [[ -z $TEST_ROOT ]] && (( EUID != 0 )); then
+      echo "omarchy-setup-security-tpm2: __rekey requires root." >&2
+      exit 1
+    fi
+    with_lock rekey_tpm2_locked
     exit
     ;;
   __rotate)
@@ -969,10 +1402,9 @@ esac
 
 case "${1:-}" in
   -h | --help)
-    echo "Usage: omarchy-setup-security-tpm2 [--on|--off|--disable|--active|--status|--sync]"
+    echo "Usage: omarchy-setup-security-tpm2 [--on|--off|--disable|--active|--status]"
     echo ""
-    echo "Enables or disables TPM2-accelerated LUKS2 disk unlock using your existing"
-    echo "disk passphrase."
+    echo "Enables or disables hardware-bound TPM2 + PIN LUKS2 disk unlock."
     exit 0
     ;;
   --active)
@@ -983,15 +1415,6 @@ case "${1:-}" in
   --status)
     (($# == 1)) || usage
     print_status
-    exit
-    ;;
-  --sync)
-    (($# == 1)) || usage
-    if [[ -z $TEST_ROOT ]] && (( EUID != 0 )); then
-      echo "omarchy-setup-security-tpm2: --sync requires root." >&2
-      exit 1
-    fi
-    with_lock enroll_locked "$(desired_pcrs)"
     exit
     ;;
   --on)
@@ -1024,10 +1447,20 @@ case "${1:-}" in
     ;;
 esac
 
-# Interactive toggle flow: turn off when active (or cleanup pending), turn on when off.
+# Interactive flow: when active, let the user re-enroll (update PCR policy) or
+# turn off; when off, turn on.
 if is_enrolled_local || [[ -f $STATE_FILE ]]; then
   print_status || true
-  do_disable_flow 0
+  echo ""
+  choice=$(gum choose --header "TPM2 Disk Unlock" \
+    "Re-enroll TPM2 (update PCR policy)" \
+    "Turn off TPM2 (restore passphrase unlock)" \
+    "Cancel") || exit 0
+  case "$choice" in
+    "Re-enroll TPM2 (update PCR policy)") do_enable_flow 1 ;;
+    "Turn off TPM2 (restore passphrase unlock)") do_disable_flow 0 ;;
+    *) echo "Aborted. No changes made." ;;
+  esac
 else
   if ! has_tpm2_device; then
     echo "No TPM 2.0 device detected on this machine." >&2
